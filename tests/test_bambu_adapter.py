@@ -16,9 +16,11 @@ import pytest
 from fake_bambu import (
     ACCESS_CODE,
     CANCELLED_ERROR,
+    HISTORY,
     SERIAL,
     FakeBambu,
     FakeFtps,
+    FakeTunnel,
     certificate,
     make_3mf,
 )
@@ -47,8 +49,12 @@ def options(**more) -> dict[str, str]:
 
 class TestConfig:
     def test_reads_its_options(self):
-        adapter = BambuAdapter.from_config("x1c", options(ftps="false", mqtt_port="18883"))
+        adapter = BambuAdapter.from_config(
+            "x1c", options(ftps="false", mqtt_port="18883", tunnel_port="16000")
+        )
 
+        assert adapter.tunnel_port == 16000
+        assert BambuAdapter.from_config("x1c", options()).tunnel_port == 6000
         assert adapter.host == "127.0.0.1"
         assert adapter.serial == SERIAL
         assert adapter.access_code == ACCESS_CODE
@@ -74,6 +80,7 @@ class TestConfig:
             ("tls_fingerprint", "abc"),
             ("ftps", "maybe"),
             ("mqtt_port", "99999"),
+            ("tunnel_port", "0"),
         ],
     )
     def test_a_bad_value_is_refused(self, option, value):
@@ -287,6 +294,41 @@ class TestRun:
         assert finished.filament_g == {0: pytest.approx(6.17)}
         assert finished.usage_estimated is True
         assert report.disconnects
+
+    def test_a_job_on_internal_storage_is_read_over_port_6000(self, cert, tmp_path):
+        sink, report = Sink(), Report()
+
+        async def scenario():
+            tunnel = FakeTunnel(*cert)
+            tunnel.start()
+            tunnel.models[HISTORY + "Benchy.gcode.3mf"] = make_3mf()
+            try:
+                async with printer(cert) as (broker, ftps):
+                    adapter = adapter_for(broker, ftps, tunnel_port=str(tunnel.port))
+                    adapter.use_state(PrinterState.load(tmp_path, "p3c"))
+                    task = asyncio.ensure_future(adapter.run(sink, report))
+                    try:
+                        await eventually(lambda: broker.subscribed and report.states)
+                        await broker.send({"command": "project_file", "subtask_name": "Benchy",
+                                           "url": "brtc://emmc/Benchy.gcode.3mf"})  # fmt: skip
+                        await broker.send(running())
+                        await eventually(lambda: sink.of(JobStarted))
+                        return ftps.retrieved, tunnel.logins
+                    finally:
+                        task.cancel()
+                        with contextlib.suppress(asyncio.CancelledError):
+                            await task
+            finally:
+                tunnel.close()
+
+        retrieved, logins = asyncio.run(scenario())
+
+        assert retrieved == []
+        assert logins == 1
+        [start] = sink.of(JobStarted)
+        assert start.estimated_filament_g == 12.34
+        pins = PrinterState.load(tmp_path, "p3c").discovery["bambu_certificates"]
+        assert set(pins) == {"mqtt", "tunnel"}
 
     def test_a_refused_access_code_is_a_warning_on_status(self, cert, tmp_path):
         report = Report()

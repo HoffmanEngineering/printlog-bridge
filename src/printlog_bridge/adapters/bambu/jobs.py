@@ -118,6 +118,9 @@ class JobTracker:
         self._reconciled = False
         self._readings: dict[int, TrayReading] = {}
         self._pending: set[asyncio.Future] = set()
+        self._project_file: tuple[str, str] | None = None
+        """The last `project_file` report's `subtask_name` and `url`: where the slicer put the
+        job it sent (`brtc://emmc/<name>` on internal storage). `pushall` doesn't repeat it."""
 
     def connected(self) -> None:
         """A new connection: the next whole status is checked against the remembered job."""
@@ -128,6 +131,11 @@ class JobTracker:
         report = message.get("print")
         if not isinstance(report, Mapping):
             return
+        if report.get("command") == "project_file":
+            self._project_file = (
+                str(report.get("subtask_name") or ""),
+                str(report.get("url") or ""),
+            )
         _merge(self.status, report)
         state = self.status.get("gcode_state")
         if not isinstance(state, str):
@@ -313,7 +321,12 @@ class JobTracker:
     async def _open(self) -> ThreeMF | None:
         if self.files is None:
             return None
-        return await self.files.open(self.status)
+        # The url only for the job its project_file sent: one started later from the screen
+        # sends none, and the merged status would still hold the last one's.
+        project = self._project_file
+        subtask = str(self.status.get("subtask_name") or "")
+        url = project[1] if project is not None and project[0] == subtask else None
+        return await self.files.open({**self.status, "url": url})
 
     def _usage(self, job: Job, progress: float) -> tuple[dict[int, float], dict[int, float]]:
         """The slicer's grams and millimeters per slot, times `progress`; nothing at 0."""

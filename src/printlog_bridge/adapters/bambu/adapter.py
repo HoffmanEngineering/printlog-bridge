@@ -1,10 +1,13 @@
-"""Bambu Lab printers (X1, P1, A1, H2), over their local MQTT broker and FTPS server.
+"""Bambu Lab printers (X1, P1, A1, H2, P2S, X2D, P3C), over their local MQTT broker and file
+services.
 
 The bridge connects to the printer itself on the LAN, as Bambu Studio does in LAN mode: MQTT over
 TLS on port 8883 (`common/mqtt.py`), user `bblp` and the printer's LAN access code, for its status
 (`jobs.py`), and FTPS on port 990 (`ftps.py`) for the job's 3MF, which has the slicer's grams per
-filament, the plate's thumbnail and the project's settings. It never sends the printer a command:
-only `pushall` (send the whole status) and `get_version`, and it never writes a file.
+filament, the plate's thumbnail and the project's settings. A job the slicer put on the printer's
+internal storage (`brtc://emmc/...`), which FTPS doesn't show, is read over port 6000 instead
+(`tunnel.py`), where the firmware allows it. It never sends the printer a command: only `pushall`
+(send the whole status) and `get_version`, and it never writes a file.
 
 Bambu's "Authorization Control" firmware (from January 2025, X1 first, then P1, A1 and the H2)
 limits what third-party software may do on the LAN. Commands that change anything need Bambu's
@@ -40,14 +43,16 @@ from .files import BambuFiles
 from .ftps import FTPS_PORT, BambuFtps, FilesRefused
 from .jobs import JobTracker
 from .tls import CertificateChanged, CertificatePin, client_context, parse_fingerprint
+from .tunnel import TUNNEL_PORT, BambuTunnel
 
 log = logging.getLogger(__name__)
 
 MQTT_PORT = 8883
 USER = "bblp"
 OPTIONS = frozenset(
-    {"host", "serial", "access_code", "tls_fingerprint", "ftps", "mqtt_port", "ftps_port"}
-)
+    {"host", "serial", "access_code", "tls_fingerprint", "ftps", "mqtt_port", "ftps_port",
+     "tunnel_port"}
+)  # fmt: skip
 PUSHALL_INTERVAL_S = 30 * 60
 """A P1 sends only what changed; a whole status now and then corrects anything missed. Not
 often: OpenBambuAPI warns that `pushall` more than every 5 minutes makes a P1P lag."""
@@ -106,6 +111,7 @@ class BambuAdapter(Adapter):
         ftps: bool = True,
         mqtt_port: int = MQTT_PORT,
         ftps_port: int = FTPS_PORT,
+        tunnel_port: int = TUNNEL_PORT,
     ) -> None:
         self.printer = printer
         self.host = host
@@ -113,9 +119,11 @@ class BambuAdapter(Adapter):
         self.access_code = access_code
         self.tls_fingerprint = tls_fingerprint
         self.ftps = ftps
-        """Whether to read each job's 3MF for the slicer's grams, its thumbnail and settings."""
+        """Whether to read each job's 3MF for the slicer's grams, its thumbnail and settings,
+        over FTPS and, for a job on internal storage, over port 6000."""
         self.mqtt_port = mqtt_port
         self.ftps_port = ftps_port
+        self.tunnel_port = tunnel_port
         self.spools: SpoolSink | None = None
         self.trace: Trace | None = None
         self.state: PrinterState | None = None
@@ -168,6 +176,7 @@ class BambuAdapter(Adapter):
             ftps=ftps,
             mqtt_port=_port(printer, values, "mqtt_port", MQTT_PORT),
             ftps_port=_port(printer, values, "ftps_port", FTPS_PORT),
+            tunnel_port=_port(printer, values, "tunnel_port", TUNNEL_PORT),
         )
 
     def describe(self) -> str:
@@ -232,7 +241,11 @@ class BambuAdapter(Adapter):
     async def run(self, sink: EventSink, report: PrinterReport) -> None:
         state = self.state or MemoryState()
         pin = CertificatePin(self.printer, self.tls_fingerprint, state)
-        files = BambuFiles(self.printer, self._ftps(pin), report) if self.ftps else None
+        files = (
+            BambuFiles(self.printer, self._ftps(pin), report, tunnel=self._tunnel(pin))
+            if self.ftps
+            else None
+        )
         tracker = JobTracker(
             self.printer, sink, CurrentJob(state), files=files, report=report, spools=self.spools
         )
@@ -359,6 +372,14 @@ class BambuAdapter(Adapter):
             self.access_code,
             port=self.ftps_port,
             verify=lambda der: pin.check(der, "ftps"),
+        )
+
+    def _tunnel(self, pin: CertificatePin) -> BambuTunnel:
+        return BambuTunnel(
+            self.host,
+            self.access_code,
+            port=self.tunnel_port,
+            verify=lambda der: pin.check(der, "tunnel"),
         )
 
     async def check(self) -> Sequence[CheckResult]:

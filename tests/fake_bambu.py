@@ -9,8 +9,9 @@ the printer does: `pushall` with the whole status, `get_version` with its module
 pushes a report to every subscriber, as a P1 or A1 pushes the fields that changed.
 
 The FTPS server takes USER/PASS, PBSZ, PROT, TYPE, PASV/EPSV, SIZE, RETR, NLST and QUIT, over TLS
-from the first byte, and serves the files in `files`. Both use a self-signed certificate made
-with `openssl` (`certificate()`), as the printer's own is from a CA nobody else trusts.
+from the first byte, and serves the files in `files`. `FakeTunnel` is the port 6000 service that
+newer printers serve their internal storage on. All use a self-signed certificate made with
+`openssl` (`certificate()`), as the printer's own is from a CA nobody else trusts.
 """
 
 from __future__ import annotations
@@ -18,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import posixpath
 import shutil
 import socket
 import ssl
@@ -395,6 +397,164 @@ class FakeFtps:
             return
         finally:
             control.close()
+
+
+TUNNEL_LOGIN, TUNNEL_LOGIN_ACK = 0x0101013F, 0x0001013F
+TUNNEL_CTRL, TUNNEL_REPLY = 0x0102013F, 0x0002013F
+HISTORY = "/userdata/model/history/"
+
+
+class FakeTunnel:
+    """The printer's port 6000 service ("BambuTunnelLocal", ClusterM/open-bamboo-networking
+    `research/06.04-port-6000.md` and `09.06-commands.md`): TLS from the first byte, 16-byte
+    frames, a login, the setup, then JSON requests. Answers `REQUEST_MEDIA_ABILITY` (7),
+    `LIST_INFO` (1) and `SUB_FILE` (2) with `zip: true`, from `models` (a path under
+    `/userdata/model/history/` to a 3MF's bytes). `allow` False answers reads with 2, as an
+    H2C's firmware does. Runs in threads of its own."""
+
+    def __init__(self, cert: Path, key: Path, *, access_code: str = ACCESS_CODE) -> None:
+        self.context = server_context(cert, key)
+        self.access_code = access_code
+        self.allow = True
+        self.models: dict[str, bytes] = {}
+        self.requests: list[dict[str, Any]] = []
+        self.logins = 0
+        self.fragment = 20480
+        self.port = 0
+        self._listener: socket.socket | None = None
+        self._closed = threading.Event()
+
+    def start(self) -> int:
+        self._listener = socket.create_server(("127.0.0.1", 0))
+        self.port = self._listener.getsockname()[1]
+        threading.Thread(target=self._accept, daemon=True).start()
+        return self.port
+
+    def close(self) -> None:
+        self._closed.set()
+        if self._listener is not None:
+            self._listener.close()
+
+    def requests_of(self, cmdtype: int) -> list[dict[str, Any]]:
+        return [r for r in self.requests if r.get("cmdtype") == cmdtype]
+
+    def _accept(self) -> None:
+        assert self._listener is not None
+        while not self._closed.is_set():
+            try:
+                raw, _ = self._listener.accept()
+            except OSError:
+                return
+            threading.Thread(target=self._session, args=(raw,), daemon=True).start()
+
+    def _session(self, raw: socket.socket) -> None:
+        try:
+            tls = self.context.wrap_socket(raw, server_side=True)
+        except (ssl.SSLError, OSError):
+            raw.close()
+            return
+        seq = 7000
+
+        def send(magic: int, payload: bytes) -> None:
+            nonlocal seq
+            seq += 1
+            tls.sendall(struct.pack("<IIII", len(payload), magic, seq, 0) + payload)
+
+        def answer(request: dict[str, Any], result: int, reply: Any = None, data: bytes = b""):
+            body: dict[str, Any] = {"cmdtype": request["cmdtype"], "mtype": 12289}
+            if reply is not None:
+                body["reply"] = reply
+            body.update(result=result, sequence=request.get("sequence"))
+            text = json.dumps(body, separators=(",", ":")).encode()
+            send(TUNNEL_REPLY, text + (b"\n\n" + data if data else b""))
+
+        try:
+            magic, payload = _tunnel_frame(tls)
+            user, code = payload[:8].rstrip(b"\0"), payload[8:16].rstrip(b"\0")
+            if magic != TUNNEL_LOGIN or user != b"bblp" or code != self.access_code.encode():
+                send(TUNNEL_LOGIN_ACK, struct.pack("<I", 1))
+                return
+            self.logins += 1
+            send(TUNNEL_LOGIN_ACK, b"\0\0\0\0")
+            magic, payload = _tunnel_frame(tls)
+            setup = json.loads(payload)
+            assert magic == TUNNEL_CTRL and setup["mtype"] == 12291
+            send(TUNNEL_REPLY, b'{"mtype":12291,"sequence":0,"result":0,"reply":{}}')
+            while True:
+                magic, payload = _tunnel_frame(tls)
+                request = json.loads(payload)
+                self.requests.append(request)
+                self._handle(request, answer)
+        except (OSError, ssl.SSLError, ValueError, EOFError):
+            return
+        finally:
+            tls.close()
+
+    def _handle(self, request: dict[str, Any], answer: Any) -> None:
+        cmdtype, req = request.get("cmdtype"), request.get("req") or {}
+        if cmdtype == 7:
+            reply: dict[str, Any] = {"api_version": 3, "storage": ["emmc", "udisk"]}
+            if self.allow:
+                reply["allow_internal_model_download"] = True
+            answer(request, 0, reply)
+        elif cmdtype == 1:
+            if not req.get("storage"):
+                answer(request, 17)
+                return
+            files = [
+                {"name": posixpath.basename(path), "path": path, "size": len(data), "time": 0}
+                for path, data in self.models.items()
+            ]
+            answer(request, 0, {"file_lists": files})
+        elif cmdtype == 2:
+            self._sub_file(request, req, answer)
+        else:
+            answer(request, 2)
+
+    def _sub_file(self, request: dict[str, Any], req: dict[str, Any], answer: Any) -> None:
+        import io
+        import zipfile
+
+        if not self.allow:
+            answer(request, 2)
+            return
+        out = io.BytesIO()
+        with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as packed:
+            for entry in req.get("paths") or []:
+                path, _, member = str(entry).rpartition("#")
+                data = self.models.get(path)
+                if data is None:
+                    answer(request, 14, {"path": entry, "size": 0})
+                    return
+                with zipfile.ZipFile(io.BytesIO(data)) as source:
+                    if member not in source.namelist():
+                        answer(request, 14, {"path": entry, "size": 0})
+                        return
+                    packed.writestr(member, source.read(member))
+        whole = out.getvalue()
+        path = str((req.get("paths") or [""])[0]).rpartition("#")[0]
+        for offset in range(0, len(whole), self.fragment):
+            chunk = whole[offset : offset + self.fragment]
+            last = offset + self.fragment >= len(whole)
+            reply = {"continue": not last, "offset": offset, "path": path, "size": len(chunk),
+                     "zip": True}  # fmt: skip
+            answer(request, 0 if last else 1, reply, chunk)
+
+
+def _tunnel_frame(tls: ssl.SSLSocket) -> tuple[int, bytes]:
+    header = _read_exactly(tls, 16)
+    length, magic = struct.unpack_from("<II", header)
+    return magic, _read_exactly(tls, length)
+
+
+def _read_exactly(tls: ssl.SSLSocket, count: int) -> bytes:
+    data = b""
+    while len(data) < count:
+        chunk = tls.recv(count - len(data))
+        if not chunk:
+            raise EOFError("closed")
+        data += chunk
+    return data
 
 
 PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32

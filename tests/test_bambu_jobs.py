@@ -65,9 +65,11 @@ class Files:
     def __init__(self, data: bytes | None = None) -> None:
         self.data = data if data is not None else make_3mf()
         self.opened = 0
+        self.urls: list[str | None] = []
 
     async def open(self, status):
         self.opened += 1
+        self.urls.append(status.get("url"))
         return ThreeMF(io.BytesIO(self.data)) if self.data else None
 
     def close(self) -> None:
@@ -274,6 +276,39 @@ class TestLifecycle:
 
         assert sink.of(JobStarted)[0].job_id == sink.of(JobFinished)[0].job_id
         assert sink.of(JobStarted)[0].job_id.endswith("-Benchy")
+
+
+class TestProjectFile:
+    URL = "brtc://emmc/Benchy.gcode.3mf"
+
+    def project_file(self, subtask: str = "Benchy") -> dict:
+        return {"command": "project_file", "subtask_name": subtask, "url": self.URL,
+                "param": "Metadata/plate_1.gcode"}  # fmt: skip
+
+    def test_the_url_of_the_jobs_project_file_reaches_its_file(self, tmp_path):
+        files = Files()
+        t = tracker(tmp_path, files=files)
+
+        run(feed(t, idle_status(), self.project_file(), job()))
+
+        assert files.urls == [self.URL]
+
+    def test_a_job_started_later_from_the_screen_doesnt_get_the_last_ones_url(self, tmp_path):
+        files = Files()
+        t = tracker(tmp_path, files=files)
+
+        run(
+            feed(
+                t,
+                idle_status(),
+                self.project_file(),
+                job(),
+                {"gcode_state": "FINISH"},
+                job(subtask_name="Boat", gcode_start_time=str(START + 600)),
+            )
+        )
+
+        assert files.urls == [self.URL, None]
 
 
 class TestAms:

@@ -8,7 +8,8 @@ Where the job's file is depends on how it was sent (ha-bambulab, `models.py`): a
 SD card or sent in LAN mode is `/<name>.gcode.3mf` or `/<name>.3mf`, a print sent through the
 cloud or from MakerWorld is cached as `/cache/<name>.3mf`, where `<name>` is the report's
 `subtask_name`. `gcode_file` names the file itself for some, and a plate inside it
-(`/data/Metadata/plate_1.gcode`, on a RAM disk FTP can't see) for others.
+(`/data/Metadata/plate_1.gcode`, on a RAM disk FTP can't see) for others. A newer printer's
+internal storage (a `brtc://emmc/` url) isn't served over FTP at all: `tunnel.py` reads that.
 
 The whole file is fetched (a few MB, at most `MAX_FILE_BYTES`) into a temporary file that is
 deleted when the job ends: the printer's FTP server is a small one, and fetching ranges of a
