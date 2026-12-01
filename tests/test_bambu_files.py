@@ -8,7 +8,7 @@ import threading
 import time
 
 import pytest
-from fake_bambu import ACCESS_CODE, PNG, FakeFtps, certificate, make_3mf
+from fake_bambu import ACCESS_CODE, HISTORY, PNG, FakeFtps, FakeTunnel, certificate, make_3mf
 
 from printlog_bridge.adapters.bambu.files import BambuFiles
 from printlog_bridge.adapters.bambu.ftps import (
@@ -20,6 +20,7 @@ from printlog_bridge.adapters.bambu.ftps import (
 )
 from printlog_bridge.adapters.bambu.threemf import Filament, ThreeMF, plate_of
 from printlog_bridge.adapters.bambu.tls import CertificateChanged
+from printlog_bridge.adapters.bambu.tunnel import BambuTunnel
 from printlog_bridge.core.status import NullReport
 
 
@@ -31,8 +32,25 @@ def ftps(tmp_path_factory):
     server.close()
 
 
+@pytest.fixture
+def tunnel(tmp_path_factory):
+    server = FakeTunnel(*certificate(tmp_path_factory.mktemp("tls")))
+    server.start()
+    yield server
+    server.close()
+
+
 def client(server: FakeFtps, password: str = ACCESS_CODE, **options) -> BambuFtps:
     return BambuFtps("127.0.0.1", password, port=server.port, timeout=5, **options)
+
+
+def files_for(ftps: FakeFtps, tunnel: FakeTunnel) -> BambuFiles:
+    return BambuFiles(
+        "p3c",
+        client(ftps),
+        NullReport(),
+        tunnel=BambuTunnel("127.0.0.1", ACCESS_CODE, port=tunnel.port, timeout=5),
+    )
 
 
 class TestCandidates:
@@ -198,6 +216,52 @@ class TestBambuFiles:
         assert asyncio.run(scenario()) is None
         assert slow.canceled
         assert slow.file.closed
+
+    def test_a_job_on_internal_storage_is_read_over_port_6000(self, ftps, tunnel):
+        tunnel.models[HISTORY + "Box.gcode.3mf"] = make_3mf()
+        status = {**self.STATUS, "url": "brtc://emmc/Box.gcode.3mf",
+                  "gcode_file": "/data/Metadata/plate_1.gcode"}  # fmt: skip
+
+        three = asyncio.run(files_for(ftps, tunnel).open(status))
+
+        assert three is not None and three.plate(1) is not None
+        assert three.thumbnail(1) == PNG
+        assert ftps.retrieved == []
+
+    def test_firmware_that_keeps_it_to_itself_falls_back_to_a_copy_on_the_card(self, ftps, tunnel):
+        tunnel.models[HISTORY + "Box.gcode.3mf"] = make_3mf()
+        tunnel.allow = False
+        ftps.files["/cache/Box.gcode.3mf"] = make_3mf()
+
+        three = asyncio.run(
+            files_for(ftps, tunnel).open({**self.STATUS, "url": "brtc://emmc/Box.gcode.3mf"})
+        )
+
+        assert three is not None
+        assert ftps.retrieved == ["/cache/Box.gcode.3mf"]
+
+    def test_with_no_copy_either_the_reason_is_logged(self, ftps, tunnel, caplog):
+        tunnel.models[HISTORY + "Box.gcode.3mf"] = make_3mf()
+        tunnel.allow = False
+
+        with caplog.at_level("INFO"):
+            three = asyncio.run(
+                files_for(ftps, tunnel).open({**self.STATUS, "url": "brtc://emmc/Box.gcode.3mf"})
+            )
+
+        assert three is None
+        assert "internal storage" in caplog.text
+        assert "external storage" in caplog.text
+
+    def test_a_job_on_the_card_never_uses_port_6000(self, ftps, tunnel):
+        ftps.files["/Box.gcode.3mf"] = make_3mf()
+
+        three = asyncio.run(
+            files_for(ftps, tunnel).open({**self.STATUS, "url": "ftp://Box.gcode.3mf"})
+        )
+
+        assert three is not None
+        assert tunnel.requests == [] and tunnel.logins == 0
 
     def test_no_second_fetch_starts_while_one_runs(self):
         slow = SlowFtps()
