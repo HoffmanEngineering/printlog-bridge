@@ -28,7 +28,8 @@ jobs:
       - run: pip install -e ".[dev]"
       - run: ruff check .
       - run: ruff format --check .
-      - run: pytest
+      # More workers than cores: most of the suite's time is spent waiting on timeouts and sockets.
+      - run: pytest -n 8
 
   shellcheck:
     timeout-minutes: 5
