@@ -101,8 +101,9 @@ def test_every_platform_is_smoke_tested_before_anything_is_published():
     assert 'tests/docker/smoke.sh printlog-bridge:smoke "${{ matrix.platform }}"' in smoke
     # Branch protection requires a check called `smoke`: the amd64 leg keeps that name.
     assert "matrix.platform == 'linux/amd64' && 'smoke'" in smoke
-    for job in ("build", "publish"):
-        assert "needs: smoke\n" in workflow_job(job)
+    # `build`, on pull requests, publishes nothing and runs beside the smoke tests.
+    assert "needs: smoke\n" in workflow_job("publish")
+    assert "push: true" not in workflow_job("build")
 
 
 def test_the_published_image_is_checked_without_logging_in():

@@ -74,8 +74,8 @@ jobs:
   build:
     # Pull requests (forks included) build every platform and push nothing, with no registry
     # access: this job has only the workflow's read-only token.
+    # Beside the smoke tests, not after them: nothing is published here, and both are required.
     if: github.event_name == 'pull_request'
-    needs: smoke
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
